@@ -131,13 +131,27 @@ def web_fetch(url: str, max_chars: int = 20_000) -> str:
         import httpx
     except ImportError:
         return "[error] httpx not installed; cannot fetch URLs"
+    from urllib.parse import urljoin
+
+    from koda.tools.web import _validate_public_url
+
     try:
-        r = httpx.get(
-            url,
-            follow_redirects=True,
-            timeout=15.0,
-            headers={"User-Agent": "koda-coding-agent/1.0"},
-        )
+        # Follow redirects by hand so every hop is checked against the SSRF guard.
+        for _ in range(6):
+            err = _validate_public_url(url)
+            if err:
+                return f"[error] {err.removeprefix('Error: ')}"
+            r = httpx.get(
+                url,
+                follow_redirects=False,
+                timeout=15.0,
+                headers={"User-Agent": "koda-coding-agent/1.0"},
+            )
+            if not r.is_redirect or not r.headers.get("location"):
+                break
+            url = urljoin(url, r.headers["location"])
+        else:
+            return "[error] too many redirects"
     except Exception as e:
         return f"[error] fetch failed: {e}"
     if r.status_code >= 400:
@@ -406,6 +420,79 @@ _GIT_READ_ONLY_SUBCOMMANDS = frozenset({
 })
 
 
+_GIT_LIST_VALUE_FLAGS = frozenset({
+    "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--sort", "--format",
+})
+_GIT_LIST_FLAGS = _GIT_LIST_VALUE_FLAGS | frozenset({
+    "--list", "--all", "--remotes", "--verbose", "--show-current", "--ignore-case",
+    "--color", "--no-color", "--column", "--no-column", "--abbrev", "--no-abbrev",
+})
+
+
+def _is_listing_only(args: list[str]) -> bool:
+    """True if ``branch``/``tag`` args can only list (never create/delete/edit).
+
+    Strict allow-list: unknown or abbreviated long flags and unknown short
+    letters in a combined cluster (``-dD``) fail closed; a bare positional is
+    a *create* unless a list flag is present.
+    """
+    listing = False
+    positional = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a.startswith("--") and a != "--":
+            name = a.split("=", 1)[0]
+            if name not in _GIT_LIST_FLAGS:
+                return False
+            listing = listing or name == "--list"
+            if name in _GIT_LIST_VALUE_FLAGS and "=" not in a:
+                i += 1
+        elif a.startswith("-") and len(a) > 1:
+            if re.fullmatch(r"-n\d*", a):
+                continue
+            if any(c not in "alrvi" for c in a[1:]):
+                return False
+            listing = listing or "l" in a
+        else:
+            positional = True
+    return listing or not positional
+
+
+def _git_guard(sc: str, args: list[str]) -> str | None:
+    """Return an error string if ``sc args`` could mutate state, else None."""
+    for a in args:
+        name = a.split("=", 1)[0]
+        # ``--output=<file>`` writes a file; git accepts unique prefixes (``--out``).
+        if a.startswith("--") and len(name) >= 3 and "--output".startswith(name):
+            return "[error] --output (or an abbreviation) writes files and is not allowed"
+    bad = False
+    if sc in ("branch", "tag"):
+        bad = not _is_listing_only(args)
+    elif sc == "remote":
+        pos = [a for a in args if not a.startswith("-")]
+        flags = [a for a in args if a.startswith("-")]
+        bad = any(f not in ("-v", "--verbose", "-n") for f in flags) or (
+            bool(pos) and pos[0] not in ("show", "get-url")
+        )
+    elif sc == "config":
+        read_flags = {"--get", "--get-all", "--get-regexp", "--list", "-l", "--get-urlmatch"}
+        write_flags = {"--unset", "--unset-all", "--add", "--replace-all", "--edit", "-e",
+                       "--remove-section", "--rename-section", "--set"}
+        bad = (
+            not args
+            or (args[0] not in read_flags and args[0] not in ("get", "list"))
+            or any(a in write_flags for a in args)
+        )
+    elif sc == "reflog":
+        bad = any(a in ("expire", "delete") for a in args)
+    if bad:
+        return f"[error] `git {sc} {' '.join(args)}` would modify the repository; refused"
+    return None
+
+
 @tool
 def git(subcommand: str, extra_args: str = "", path: str = ".") -> str:
     """Run a **read-only** git subcommand.
@@ -445,6 +532,9 @@ def git(subcommand: str, extra_args: str = "", path: str = ".") -> str:
     # so quoted values like ``--pretty=format:'%h %s'`` survive intact.
     import shlex
     parts = [sc, *shlex.split(extra_args)] if extra_args else [sc]
+    err = _git_guard(sc, parts[1:])
+    if err:
+        return err
     return _git(parts, cwd=path)
 
 
@@ -862,10 +952,10 @@ class _BackgroundProc:
 
     def terminate(self) -> None:
         """SIGTERM then SIGKILL the whole process group."""
-        try:
-            pgid = os.getpgid(self.proc.pid)
-        except ProcessLookupError:
-            return
+        # start_new_session=True makes the child its own group leader, so the
+        # group id is its pid. Using it directly (not os.getpgid on a possibly
+        # reaped pid) still reaches children of a shell that already exited.
+        pgid = self.proc.pid
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(pgid, sig)
